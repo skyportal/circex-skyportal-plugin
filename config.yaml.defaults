@@ -31,6 +31,9 @@ services:
                     # Store the structured extraction on the event. Needs a
                     # skyportal with the gcneventextractions table.
                     extraction: false
+                    # Store the circular's full text on the event. Needs a
+                    # skyportal with the gcncirculars table.
+                    circular: false
                 resolver:
                     # Rungs tried in order; first hit wins.
                     #   alias       substring match on GcnEvent.aliases

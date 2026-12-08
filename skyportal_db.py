@@ -145,6 +145,19 @@ class SkyPortalWriter:
             )
         )
 
+    async def write_circular(self, session: Any, dateobs: Any, record: dict[str, Any]) -> None:
+        """Keep the circular's full text on its event, so SkyPortal can serve it
+        without going back to gcn.nasa.gov."""
+        self._record("circular", {"dateobs": str(dateobs), "circular_id": record.get("circularId")})
+        if not self.live:
+            return
+        from skyportal.handlers.api.gcn import store_gcn_circular
+
+        # A savepoint, so a failed insert does not abort the transaction that
+        # carries the circular's photometry and redshift.
+        async with session.begin_nested():
+            await store_gcn_circular(session, record, dateobs)
+
     async def set_redshift(self, session: Any, obj_id: str, z: float, z_err: float | None) -> None:
         self._record("redshift", {"obj_id": obj_id, "redshift": z, "redshift_error": z_err})
         if not self.live:

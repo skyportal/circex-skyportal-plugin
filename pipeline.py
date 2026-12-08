@@ -364,6 +364,14 @@ async def process_circular(
     if needs_reaggregation(records, match):
         records, actions = reaggregated(record, match, extractor=extractor, fetch=fetch, cfg=cfg)
 
+    if writes.get("circular", False):
+        # Needs skyportal with the gcncirculars table. A failure is logged and the
+        # measurements below are still written.
+        try:
+            await writer.write_circular(session, match.dateobs, record)
+        except Exception as exc:
+            log.warning("could not store circular %s: %s", circular_id, exc)
+
     # A retraction cannot un-post what an earlier circular already wrote, so the
     # rows are marked unreliable instead — the reader sees the measurement and
     # the reason it is no longer trusted.

@@ -1,5 +1,7 @@
 """The write gate: nothing reaches the database unless `live` is set."""
 
+import pytest
+
 from skyportal_db import SkyPortalWriter, render_plan
 
 
@@ -51,6 +53,47 @@ async def test_extraction_is_planned_but_not_written_in_dry_run():
     await writer.write_extraction(None, "2026-06-04T20:20:37", 44834, {"event": "x"})
     assert [p["op"] for p in writer.plan] == ["extraction"]
     assert writer.plan[0]["payload"]["circular_id"] == 44834
+
+
+async def test_circular_text_is_planned_but_not_written_in_dry_run():
+    writer = SkyPortalWriter(live=False)
+    await writer.write_circular(None, "2026-06-04T20:20:37", {"circularId": 44834, "body": "x"})
+    assert writer.plan == [
+        {"op": "circular", "payload": {"dateobs": "2026-06-04T20:20:37", "circular_id": 44834}}
+    ]
+
+
+async def test_circular_text_is_written_inside_a_savepoint(monkeypatch):
+    """A failed store rolls back to the savepoint and still raises to the caller."""
+    import sys
+    import types
+
+    events = []
+
+    class _Savepoint:
+        async def __aenter__(self):
+            events.append("savepoint")
+
+        async def __aexit__(self, exc_type, exc, tb):
+            events.append("rollback" if exc_type else "release")
+            return False
+
+    class _Session:
+        def begin_nested(self):
+            return _Savepoint()
+
+    async def store_gcn_circular(session, record, dateobs):
+        events.append("store")
+        raise RuntimeError("relation gcncirculars does not exist")
+
+    gcn = types.ModuleType("skyportal.handlers.api.gcn")
+    gcn.store_gcn_circular = store_gcn_circular
+    monkeypatch.setitem(sys.modules, "skyportal.handlers.api.gcn", gcn)
+
+    writer = SkyPortalWriter(live=True)
+    with pytest.raises(RuntimeError):
+        await writer.write_circular(_Session(), "2026-06-04T20:20:37", {"circularId": 44834})
+    assert events == ["savepoint", "store", "rollback"]
 
 
 async def test_photometry_and_extraction_share_one_origin():

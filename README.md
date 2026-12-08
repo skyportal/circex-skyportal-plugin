@@ -28,6 +28,7 @@ GCN circular  ──►  circex extract  ──►  resolve GcnEvent  ──► 
 | redshift | `Obj.redshift` |
 | the counterpart | `SourcesConfirmedInGCN` |
 | classification, notes, provenance | a comment on the event |
+| the circular's full text (`writes.circular`) | `GcnCircular`, via `store_gcn_circular` |
 
 Each channel is switched independently in `writes:`, all behind the
 `writes.live` master switch.
