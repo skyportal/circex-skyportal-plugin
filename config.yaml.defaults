@@ -49,6 +49,8 @@ services:
                 extractor:
                     # regex | llama | hybrid
                     kind: hybrid
+                    llm: llama
+                    anthropic_api_key:
                     # llama.cpp OpenAI-compatible server; empty falls back to a
                     # local server on the default port.
                     llama_url:

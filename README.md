@@ -93,6 +93,11 @@ service resume where it stopped rather than skipping the backlog.
 - `hybrid` (default) — Circex's measured routing: regex for event names and
   coordinates, the constrained LLM for photometry, redshift and classification.
 
+`extractor.llm` picks the model behind `llama` and `hybrid`: `llama` (the
+default, the llama.cpp server below), or `claude-haiku` / `claude-sonnet`
+(Claude Haiku 5.5 or Sonnet 5.5 through the Anthropic API, with its key in
+`anthropic_api_key`, or `ANTHROPIC_API_KEY` when that is empty).
+
 `llama_url` points at a llama.cpp OpenAI-compatible server; `llama_api_key` is
 sent as a bearer token when the server is behind one. Set both per deployment.
 

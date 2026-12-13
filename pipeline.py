@@ -58,16 +58,30 @@ def build_extractor(cfg: dict[str, Any]) -> Any:
         Path(cache_path).parent.mkdir(parents=True, exist_ok=True)
         cache = LLMCache(Path(cache_path))
 
-    from circex.extract.llm.llama_server import LlamaServerExtractor
+    llm_name = (ecfg.get("llm") or "llama").lower()
+    if llm_name == "llama":
+        from circex.extract.llm.llama_server import LlamaServerExtractor
 
-    llm = LlamaServerExtractor(
-        base_url=ecfg.get("llama_url") or "http://localhost:8080",
-        model_id=ecfg.get("llama_model") or "mistral-7b",
-        cache=cache,
-        timeout=float(ecfg.get("llama_timeout") or 300),
-        require_fields=bool(ecfg.get("llama_require_fields", False)),
-        api_key=ecfg.get("llama_api_key") or None,
-    )
+        llm = LlamaServerExtractor(
+            base_url=ecfg.get("llama_url") or "http://localhost:8080",
+            model_id=ecfg.get("llama_model") or "mistral-7b",
+            cache=cache,
+            timeout=float(ecfg.get("llama_timeout") or 300),
+            require_fields=bool(ecfg.get("llama_require_fields", False)),
+            api_key=ecfg.get("llama_api_key") or None,
+        )
+    else:
+        from circex.extract.llm.claude import CLAUDE_MODELS, ClaudeExtractor
+
+        if llm_name not in CLAUDE_MODELS:
+            raise ValueError(
+                f"unknown extractor llm {llm_name!r} (expected llama, {', '.join(CLAUDE_MODELS)})"
+            )
+        llm = ClaudeExtractor(
+            model_id=CLAUDE_MODELS[llm_name],
+            cache=cache,
+            api_key=ecfg.get("anthropic_api_key") or None,
+        )
     if kind == "llama":
         return llm
     if kind == "hybrid":
