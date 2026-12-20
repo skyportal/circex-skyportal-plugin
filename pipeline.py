@@ -305,6 +305,8 @@ async def resolve_circular(
         order=rcfg.get("order"),
         window_hours=float(rcfg.get("window_hours") or 12),
         text=" ".join(str(r.get("body") or "") for r in records),
+        position=_position(actions),
+        cumprob=float(rcfg.get("localization_cumprob") or 0.95),
     )
 
 
