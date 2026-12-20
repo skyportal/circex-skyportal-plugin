@@ -206,8 +206,58 @@ def _pick(events, centre):
     return min(events, key=lambda e: abs((e.dateobs - centre).total_seconds()))
 
 
+async def _located(session, events, position, cumprob):
+    """The events whose localization can hold the circular's position.
+
+    A date or a time alone binds every burst of a day to the only event SkyPortal
+    has that day. Events without a localization, and circulars without a position,
+    have nothing to compare and are kept.
+    """
+    if position is None:
+        return events
+    import math
+
+    from skyportal.utils.crossmatch import (
+        cone_from_localization_name,
+        contained_in_localization,
+        great_circle_distance,
+    )
+
+    ra, dec, error = position
+    if isinstance(error, list):
+        error = next((e for e in error if isinstance(e, int | float)), None)
+    error = float(error) if isinstance(error, int | float) and error > 0 else 0.0
+    scale = math.sqrt(-2 * math.log(1 - cumprob))
+    kept = []
+    for event in events:
+        if not event.localizations:
+            kept.append(event)
+            continue
+        for localization in event.localizations:
+            cone = cone_from_localization_name(localization.localization_name)
+            if cone is None:
+                inside = await contained_in_localization(
+                    session, localization, [(ra, dec)], cumprob=cumprob
+                )
+            else:
+                separation = great_circle_distance(cone[0], cone[1], ra, dec)
+                inside = separation <= scale * math.hypot(cone[2], error)
+            if inside:
+                kept.append(event)
+                break
+    return kept
+
+
 async def resolve_event(
-    session, *, names, trigger_time=None, order=None, window_hours=12.0, text=""
+    session,
+    *,
+    names,
+    trigger_time=None,
+    order=None,
+    window_hours=12.0,
+    text="",
+    position=None,
+    cumprob=0.95,
 ):
     """First rung that hits wins. None means the event isn't in SkyPortal yet."""
     order = order or ["alias", "trigger_id", "designation", "trigger"]
@@ -227,12 +277,14 @@ async def resolve_event(
                 if day is None:
                     continue
                 centre = datetime(day.year, day.month, day.day, 12)
-                picked = _pick(await _events_in_window(session, centre, 12.0), trigger_time)
+                events = await _events_in_window(session, centre, 12.0)
+                picked = _pick(await _located(session, events, position, cumprob), trigger_time)
                 if picked is not None:
                     return _to_match(picked, f"designation:{name}")
         elif rung == "trigger" and trigger_time is not None:
             centre = trigger_time.replace(tzinfo=None)
-            picked = _pick(await _events_in_window(session, centre, window_hours), trigger_time)
+            events = await _events_in_window(session, centre, window_hours)
+            picked = _pick(await _located(session, events, position, cumprob), trigger_time)
             if picked is not None:
                 return _to_match(picked, "trigger")
     return None

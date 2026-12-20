@@ -49,7 +49,10 @@ The hard part. A circular says "GRB 260604C"; SkyPortal keys events by
    `GRB 260604C` becomes 2026-06-04 and that day is searched.
 3. **trigger** — the circular's own trigger time, ± `window_hours`.
 
-Where a window holds several events, the one nearest the trigger time wins.
+In rungs 2 and 3, an event whose localization cannot hold the circular's
+position (within `localization_cumprob`) is skipped, so a burst is not bound to
+another event of the same day. Where a window still holds several events, the
+one nearest the trigger time wins.
 
 Rung 1 is what the alias write feeds: the first circular of an event usually
 resolves by designation, and every later one by alias.
