@@ -96,6 +96,9 @@ async def _events_in_window(session, centre, hours):
     )
 
 
+_CLOCK_TIME = re.compile(r"(?<!\d)(\d{1,2}):(\d{2}):(\d{2})")
+_MAX_TIME_OFFSET_SECONDS = 60
+
 # Short numbers appear all over circular prose; an id core is long.
 _MIN_EMBEDDED_DIGITS = 9
 
@@ -206,15 +209,28 @@ def _pick(events, centre):
     return min(events, key=lambda e: abs((e.dateobs - centre).total_seconds()))
 
 
-async def _located(session, events, position, cumprob):
+async def _located(session, events, position, cumprob, text):
     """The events whose localization can hold the circular's position.
 
     A date or a time alone binds every burst of a day to the only event SkyPortal
-    has that day. Events without a localization, and circulars without a position,
-    have nothing to compare and are kept.
+    has that day. An event without a localization is kept only when the circular
+    cites its time. A circular without a position has nothing to compare.
     """
-    if position is None:
-        return events
+    cited = [int(h) * 3600 + int(m) * 60 + int(s) for h, m, s in _CLOCK_TIME.findall(text)]
+    kept = []
+    localized = []
+    for event in events:
+        if event.localizations:
+            localized.append(event)
+            continue
+        at = event.dateobs
+        seconds = at.hour * 3600 + at.minute * 60 + at.second
+        offsets = [(seconds - c) % 86400 for c in cited]
+        if any(min(o, 86400 - o) <= _MAX_TIME_OFFSET_SECONDS for o in offsets):
+            kept.append(event)
+    if position is None or not localized:
+        return kept + localized
+
     import math
 
     from skyportal.utils.crossmatch import (
@@ -228,11 +244,7 @@ async def _located(session, events, position, cumprob):
         error = next((e for e in error if isinstance(e, int | float)), None)
     error = float(error) if isinstance(error, int | float) and error > 0 else 0.0
     scale = math.sqrt(-2 * math.log(1 - cumprob))
-    kept = []
-    for event in events:
-        if not event.localizations:
-            kept.append(event)
-            continue
+    for event in localized:
         for localization in event.localizations:
             cone = cone_from_localization_name(localization.localization_name)
             if cone is None:
@@ -278,13 +290,15 @@ async def resolve_event(
                     continue
                 centre = datetime(day.year, day.month, day.day, 12)
                 events = await _events_in_window(session, centre, 12.0)
-                picked = _pick(await _located(session, events, position, cumprob), trigger_time)
+                picked = _pick(
+                    await _located(session, events, position, cumprob, text), trigger_time
+                )
                 if picked is not None:
                     return _to_match(picked, f"designation:{name}")
         elif rung == "trigger" and trigger_time is not None:
             centre = trigger_time.replace(tzinfo=None)
             events = await _events_in_window(session, centre, window_hours)
-            picked = _pick(await _located(session, events, position, cumprob), trigger_time)
+            picked = _pick(await _located(session, events, position, cumprob, text), trigger_time)
             if picked is not None:
                 return _to_match(picked, "trigger")
     return None
