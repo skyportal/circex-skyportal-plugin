@@ -51,8 +51,9 @@ The hard part. A circular says "GRB 260604C"; SkyPortal keys events by
 
 In rungs 2 and 3, an event whose localization cannot hold the circular's
 position (within `localization_cumprob`) is skipped, so a burst is not bound to
-another event of the same day. Where a window still holds several events, the
-one nearest the trigger time wins.
+another event of the same day. An event with no localization is only kept when
+the circular cites its time, to the minute. Where a window still holds several
+events, the one nearest the trigger time wins.
 
 Rung 1 is what the alias write feeds: the first circular of an event usually
 resolves by designation, and every later one by alias.
