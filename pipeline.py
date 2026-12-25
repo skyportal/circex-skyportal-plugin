@@ -464,6 +464,17 @@ def renamed(actions: Any, obj_id: str) -> Any:
     )
 
 
+def regated(actions: Any, stored: dict[str, dict[str, Any]]) -> Any:
+    """The actions' sources marked held, and moved only as circex's gate allows,
+    by what SkyPortal holds under their ids now."""
+    try:
+        from circex.bot.aggregate import gate_position_moves, locate_sources
+    except ImportError:  # a circex without the gate writes as before
+        return actions
+    sitting, absent = locate_sources(actions, stored=stored.get)
+    return gate_position_moves(actions, sitting, absent)
+
+
 async def resolve_circular(
     session: Any, *, records: list[dict[str, Any]], actions: Any, cfg: dict[str, Any]
 ) -> Any:
@@ -570,6 +581,10 @@ async def process_circular(
         result.obj_id = await gcn_event.counterpart_id(session, match, names, actions.source.id)
         if result.obj_id != actions.source.id:
             actions = renamed(actions, result.obj_id)
+            # Routing placed the source under its old id; under the one the
+            # event already has, it is upserted without a position and moved
+            # only onto a strictly better one.
+            actions = regated(actions, await stored_sources(session, actions))
 
     # A retraction cannot un-post what an earlier circular already wrote, so the
     # rows are marked unreliable instead — the reader sees the measurement and

@@ -558,3 +558,23 @@ async def test_handle_record_resolves_a_follow_up_to_a_held_source(
     await main.handle_record(RECORDS[0], ctx)
 
     assert (handed["match"] is not None) is resolves
+
+
+async def test_a_source_renamed_to_the_events_linked_counterpart_is_gated_there(
+    cfg, stored, linked
+):
+    """The GcnEvent already links EP261007a, a name circex did not know the
+    event by. Written under it, the source is held: posted without ra/dec, and
+    moved only because the afterglow beats EP261007a's 20-arcsec position."""
+    linked["GRB261007A"] = "EP261007a"
+    stored["EP261007a"] = held()
+    built = circex_actions(
+        source=upsert("GRB261007A"),
+        photometry=[point("GRB261007A")],
+        source_aliases=("GRB261007A",),
+    )
+    _, plan = await run(cfg, built)
+
+    assert ops(plan, "source") == [{"id": "EP261007a", "group_ids": [1988]}]
+    assert [m["id"] for m in ops(plan, "move_source")] == ["EP261007a"]
+    assert [p["obj_id"] for p in ops(plan, "photometry")] == ["EP261007a"]
