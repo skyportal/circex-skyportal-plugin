@@ -112,6 +112,7 @@ class FakeActions:
 class FakePoint:
     filter: str
     mjd: float = 60015.1
+    obj_id: str = "GRB230307A"
 
 
 def test_the_comment_reports_the_circular_and_the_writes():

@@ -118,6 +118,72 @@ def detection_window(points: list[Any], pad_days: float = 1.0) -> tuple[str, str
     return mjd_to_iso(min(mjds) - pad_days), mjd_to_iso(max(mjds) + pad_days)
 
 
+def retracted_ids(actions: Any) -> list[str]:
+    """Ids whose earlier Circex photometry a retraction in the gather withdraws.
+
+    A circex without `retracted_ids` withdraws the whole event on a retraction,
+    so the event's own id stands in: its source, or with none (a retraction now
+    creates none) the canonical id that source was posted under.
+    """
+    named = getattr(actions, "retracted_ids", None)
+    if named is not None:
+        return list(named)
+    if not any(getattr(e, "retraction", False) for e in actions.extractions):
+        return []
+    if actions.source is not None:
+        return [actions.source.id]
+    return list(getattr(actions, "source_aliases", ())[:1])
+
+
+@dataclass
+class Writable:
+    """What the actions can write, and what has no source to take it."""
+
+    sources: list[Any] = field(default_factory=list)
+    photometry: list[Any] = field(default_factory=list)
+    redshifts: list[tuple[str, float, float | None]] = field(default_factory=list)
+    orphaned_photometry: list[Any] = field(default_factory=list)
+    orphaned_redshifts: list[tuple[str, float, float | None]] = field(default_factory=list)
+
+
+def writable(actions: Any) -> Writable:
+    """Points and redshifts only for a source written here or one circex marked existing.
+
+    Photometry for an object that does not exist fails `add_external_photometry`
+    and with it the whole circular; this is the rule circex's own poster applies.
+    """
+    sources: dict[str, Any] = {}
+    for upsert in (actions.source, *getattr(actions, "candidate_sources", ())):
+        if upsert is not None:
+            sources.setdefault(upsert.id, upsert)
+    out = Writable(sources=list(sources.values()))
+    targets = set(sources) | set(getattr(actions, "existing_targets", ()))
+    for point in actions.photometry:
+        (out.photometry if point.obj_id in targets else out.orphaned_photometry).append(point)
+
+    aliases = getattr(actions, "source_aliases", ())
+    event_id = actions.source.id if actions.source is not None else next(iter(aliases), None)
+    redshifts = list(getattr(actions, "candidate_redshifts", ()))
+    if actions.redshift is not None and event_id is not None:
+        redshifts.insert(0, (event_id, *actions.redshift))
+    for entry in redshifts:
+        (out.redshifts if entry[0] in targets else out.orphaned_redshifts).append(entry)
+    return out
+
+
+def has_writes(actions: Any) -> bool:
+    """Whether there is anything to resolve the event for.
+
+    Candidates are sources in their own right and a retraction flags rows
+    posted earlier, so neither needs the event to have a source.
+    """
+    return bool(
+        writable(actions).sources
+        or getattr(actions, "existing_targets", ())
+        or retracted_ids(actions)
+    )
+
+
 # Identifies this event's Circex comment so later circulars update it in place.
 COMMENT_MARKER = "Extracted by Circex"
 
@@ -152,17 +218,21 @@ def build_comment(actions: Any, records: list[dict[str, Any]]) -> str:
         lines.append("**Reported**")
         lines.extend(reported)
 
-    written = _written_lines(actions)
+    planned = writable(actions)
+    written = _written_lines(actions, planned)
     lines.append("")
     lines.append("**Written to SkyPortal**")
     lines.extend(written or ["- nothing postable from this circular"])
 
-    if actions.skipped_reasons:
-        counts = Counter(actions.skipped_reasons)
+    counts = Counter(actions.skipped_reasons)
+    counts.update(f"no source for {p.obj_id}" for p in planned.orphaned_photometry)
+    if counts or planned.orphaned_redshifts:
         lines.append("")
         lines.append("**Not written**")
         for reason, n in sorted(counts.items()):
             lines.append(f"- {n} photometry row(s): {reason}")
+        for obj_id, z, _ in planned.orphaned_redshifts:
+            lines.append(f"- redshift z = {z}: no source for {obj_id}")
 
     notes = list(dict.fromkeys(n for e in actions.extractions for n in e.extraction_meta.notes))
     if notes:
@@ -218,18 +288,23 @@ def _epoch(row: Any) -> str:
     return (row.obs_time or "").replace("T", " ").replace("Z", " UT").strip()
 
 
-def _written_lines(actions: Any) -> list[str]:
+def _written_lines(actions: Any, planned: Writable) -> list[str]:
     lines: list[str] = []
-    if actions.source is not None:
+    for upsert in planned.sources:
+        kind = "Source" if upsert is actions.source else "Candidate source"
+        lines.append(f"- {kind} `{upsert.id}` at RA={upsert.ra}, Dec={upsert.dec}")
+    bands: dict[str, list[str]] = {}
+    for point in planned.photometry:
+        bands.setdefault(point.obj_id, []).append(point.filter)
+    for obj_id, filters in bands.items():
         lines.append(
-            f"- Source `{actions.source.id}` at RA={actions.source.ra}, Dec={actions.source.dec}"
+            f"- {len(filters)} photometry point(s) on `{obj_id}`: {', '.join(sorted(set(filters)))}"
         )
-    if actions.photometry:
-        bands = sorted({p.filter for p in actions.photometry})
-        lines.append(f"- {len(actions.photometry)} photometry point(s): {', '.join(bands)}")
-    if actions.redshift is not None:
-        z, z_err = actions.redshift
-        lines.append(f"- Redshift z = {z}" + (f" +/- {z_err}" if z_err is not None else ""))
+    for obj_id, z, z_err in planned.redshifts:
+        error = f" +/- {z_err}" if z_err is not None else ""
+        lines.append(f"- Redshift z = {z}{error} on `{obj_id}`")
+    for obj_id in retracted_ids(actions):
+        lines.append(f"- Earlier Circex photometry on `{obj_id}` marked unreliable (retracted)")
     for label in _classifications(actions):
         lines.append(f"- Classification: {label}")
     return lines
@@ -385,13 +460,14 @@ async def process_circular(
         else prepare_circular(record, extractor=extractor, fetch=fetch, cfg=cfg)
     )
     result = ProcessResult(circular_id=circular_id)
-    # A circular that tabulates candidates has no event-level source of its own:
-    # the objects it announces are the sources, so it must not stop here.
-    if actions.source is None and not actions.candidate_sources:
+    if not has_writes(actions):
         return result
-    result.obj_id = (
-        actions.source.id if actions.source is not None else actions.candidate_sources[0].id
-    )
+    ids = [
+        *(s.id for s in writable(actions).sources),
+        *getattr(actions, "existing_targets", ()),
+        *retracted_ids(actions),
+    ]
+    result.obj_id = ids[0] if ids else None
 
     names = event_names(actions)
     result.names = names
@@ -416,24 +492,21 @@ async def process_circular(
     # rows are marked unreliable instead — the reader sees the measurement and
     # the reason it is no longer trusted.
     withdrawn = [e.circular_id for e in actions.extractions if e.retraction]
-    if withdrawn and actions.source is not None:
-        result.rejected = await writer.reject_photometry(
+    for obj_id in retracted_ids(actions):
+        result.rejected += await writer.reject_photometry(
             session,
-            actions.source.id,
+            obj_id,
             "Counterpart retracted by " + ", ".join(f"GCN {c}" for c in withdrawn) + ".",
         )
 
+    planned = writable(actions)
     if writes.get("source", True):
-        # A circular tabulating counterpart candidates names each one, so each is
-        # written as its own source before the photometry that keys to it.
-        for candidate in actions.candidate_sources:
-            await writer.write_source(session, candidate, group_ids)
-        if actions.source is not None:
-            await writer.write_source(session, actions.source, group_ids)
-        result.photometry = await writer.write_photometry(session, actions.photometry, group_ids)
-        if actions.redshift is not None and actions.source is not None:
-            z, z_err = actions.redshift
-            await writer.set_redshift(session, actions.source.id, z, z_err)
+        # Each source goes in before the photometry that keys to it.
+        for upsert in planned.sources:
+            await writer.write_source(session, upsert, group_ids)
+        result.photometry = await writer.write_photometry(session, planned.photometry, group_ids)
+        for obj_id, z, z_err in planned.redshifts:
+            await writer.set_redshift(session, obj_id, z, z_err)
 
     if writes.get("extraction", False):
         # Needs skyportal with the gcneventextractions table; a deployment
@@ -463,7 +536,8 @@ async def process_circular(
         writer,
         match,
         names=names,
-        obj_id=actions.source.id,
+        obj_id=actions.source.id if actions.source is not None else None,
+        candidate_ids=[s.id for s in planned.sources if s is not actions.source],
         comment=build_comment(actions, records),
         detection_window=detection_window(actions.photometry),
         position=_position(actions),

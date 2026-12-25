@@ -83,7 +83,7 @@ async def handle_record(record: dict[str, Any], ctx: dict[str, Any]) -> pipeline
     # leaves a transaction idle.
     records, actions = prepared
     match = None
-    if actions.source is not None:
+    if pipeline.has_writes(actions):
         async with models.async_plain_session_factory() as session:
             match = await pipeline.resolve_circular(
                 session, records=records, actions=actions, cfg=ctx["cfg"]

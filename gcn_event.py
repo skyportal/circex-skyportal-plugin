@@ -349,8 +349,13 @@ async def write_event_bindings(
     localization_cumprob=0.95,
     position=None,
     writes=None,
+    candidate_ids=(),
 ):
-    """Attach the extraction to the event: aliases, counterpart, comment, tag."""
+    """Attach the extraction to the event: aliases, counterpart, comment, tag.
+
+    A tabulated candidate is proposed alongside the counterpart: "pending" is
+    exactly an association nobody has vetted yet.
+    """
     writes = writes or {}
     fresh = [n for n in names if n and not _alias_present(match.aliases, n)]
     if fresh and writes.get("alias", True):
@@ -358,7 +363,8 @@ async def write_event_bindings(
         if writer.live:
             await _add_aliases(session, match.dateobs, fresh)
 
-    if obj_id is not None and writes.get("confirm_in_gcn", True):
+    obj_ids = [i for i in (obj_id, *candidate_ids) if i is not None]
+    if obj_ids and writes.get("confirm_in_gcn", True):
         # sources_in_gcn confirms a source against a localization, so an event
         # with no skymap yet cannot take the association. Circular-only events
         # have none, so synthesize a cone from the reported position first.
@@ -367,18 +373,19 @@ async def write_event_bindings(
         # GcnEventObj links the obj to the event and carries a vetting status;
         # it needs no localization, so the association is no longer gated on the
         # event having a skymap or on a detection window being known.
-        writer._record(
-            "gcn_event_obj",
-            {"dateobs": str(match.dateobs), "source_id": obj_id, "status": "pending"},
-        )
-        if writer.live:
-            # The association is the optional part of the binding; the comment
-            # below is the record of what happened. Failing here used to abort
-            # before the comment was ever written.
-            try:
-                await _confirm_source(session, match, obj_id, writer.user_id)
-            except Exception as exc:
-                log.warning("could not associate %s with %s: %s", obj_id, match.dateobs, exc)
+        for oid in obj_ids:
+            writer._record(
+                "gcn_event_obj",
+                {"dateobs": str(match.dateobs), "source_id": oid, "status": "pending"},
+            )
+            if writer.live:
+                # The association is the optional part of the binding; the comment
+                # below is the record of what happened. Failing here used to abort
+                # before the comment was ever written.
+                try:
+                    await _confirm_source(session, match, oid, writer.user_id)
+                except Exception as exc:
+                    log.warning("could not associate %s with %s: %s", oid, match.dateobs, exc)
 
     if comment and writes.get("comment", True):
         writer._record("comment", {"dateobs": str(match.dateobs), "text": comment})
