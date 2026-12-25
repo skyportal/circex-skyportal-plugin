@@ -36,7 +36,15 @@ class SkyPortalWriter:
             log.info("dry-run %s %s", op, payload)
 
     async def write_source(self, session: Any, source: Any, group_ids: list[int]) -> None:
-        payload = {"id": source.id, "ra": source.ra, "dec": source.dec}
+        payload: dict[str, Any] = {"id": source.id}
+        # post_source_async keeps a held object's ra/dec but re-indexes its
+        # healpix to whatever is posted, so a held source is sent no position.
+        if not getattr(source, "exists", False):
+            if hasattr(source, "position_payload"):
+                # ra_err/dec_err keep how good the position is for later circulars.
+                payload.update(source.position_payload())
+            else:
+                payload.update(ra=source.ra, dec=source.dec)
         if group_ids:
             payload["group_ids"] = group_ids
         self._record("source", payload)
@@ -45,6 +53,53 @@ class SkyPortalWriter:
         from skyportal.handlers.api.source import post_source_async
 
         await post_source_async(payload, self.user_id, session, refresh_source=False)
+
+    async def move_source(self, session: Any, source: Any) -> bool:
+        """Move a held source onto a better position, as PATCH /sources does.
+
+        SkyPortal refuses to move an object with candidates or alerts, so one is
+        left in place, and a failed move is undone alone: a refined position is
+        not worth failing the circular over. True when the source moved.
+        """
+        self._record("move_source", {"id": source.id, **source.position_payload()})
+        if not self.live:
+            return True
+        import asyncio
+
+        import astropy.units as u
+        import healpix_alchemy as ha
+        import sqlalchemy as sa
+        from skyportal.handlers.api.source import remove_obj_thumbnails
+        from skyportal.models import Candidate, Obj
+
+        # Flushed first, so a failure inside the savepoint is the move's own.
+        await session.flush()
+        try:
+            async with session.begin_nested():
+                candidate = await session.scalar(
+                    sa.select(Candidate.id).where(Candidate.obj_id == source.id).limit(1)
+                )
+                if candidate is not None:
+                    log.info("not moving %s: it has candidates", source.id)
+                    return False
+                obj = await session.scalar(sa.select(Obj).where(Obj.id == source.id))
+                shifted = (obj.ra, obj.dec) != (source.ra, source.dec)
+                obj.ra, obj.dec = source.ra, source.dec
+                obj.ra_err = obj.dec_err = source.position_error
+                obj.healpix = ha.constants.HPX.lonlat_to_healpix(
+                    source.ra * u.deg, source.dec * u.deg
+                )
+        except Exception as exc:
+            log.warning("could not move %s: %s", source.id, exc)
+            return False
+        if shifted:
+            # Its cutouts show the old field; SkyPortal drops them on a move too.
+            try:
+                await asyncio.to_thread(remove_obj_thumbnails, source.id)
+            except Exception as exc:
+                log.warning("could not drop the thumbnails of %s: %s", source.id, exc)
+        log.info("moved %s to %s, %s", source.id, source.ra, source.dec)
+        return True
 
     async def write_photometry(self, session: Any, points: list[Any], group_ids: list[int]) -> int:
         """Post photometry, one call per instrument.

@@ -32,6 +32,16 @@ GCN circular  ──►  circex extract  ──►  resolve GcnEvent  ──► 
 Each channel is switched independently in `writes:`, all behind the
 `writes.live` master switch.
 
+Before writing, the ids a circular could write to are looked up as `Obj` rows
+and Circex routes the circular onto those that exist: an event SkyPortal holds
+as `EP261221a` is written there rather than to a second object `GRB261221A`,
+and a follow-up's photometry and redshift reach the source an earlier circular
+created. A new source is posted with its error as `ra_err`/`dec_err`; one that
+exists is posted without a position, since `post_source_async` would keep its
+own but re-index its healpix to the one posted. It is moved, the way
+`PATCH /sources` moves one, only onto a strictly better position Circex judges
+to be the same object, and never when it has candidates.
+
 Photometry is not deduplicated by this service. SkyPortal has a unique index
 over `(obj_id, instrument_id, origin, mjd, fluxerr, flux)` and
 `add_external_photometry` resolves collisions against it, so re-seeing an event

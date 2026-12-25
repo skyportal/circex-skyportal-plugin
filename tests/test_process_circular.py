@@ -1,12 +1,15 @@
 """What one circular plans to write, in dry run and without a database."""
 
+import sys
 import types
 from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
+from circex.bot.skyportal_map import PhotometryPoint, SkyPortalActions, SourceUpsert
 
 import gcn_event
+import main
 import pipeline
 from skyportal_db import SkyPortalWriter
 
@@ -63,6 +66,18 @@ def actions(**fields):
         "extractions": (Extraction(),),
     }
     return types.SimpleNamespace(**{**base, **fields})
+
+
+@pytest.fixture(autouse=True)
+def stored(monkeypatch):
+    """SkyPortal's sources by id, as the lookup reads them; empty unless filled."""
+    held = {}
+
+    async def lookup(session, actions):
+        return held
+
+    monkeypatch.setattr(pipeline, "stored_sources", lookup)
+    return held
 
 
 async def run(cfg, built):
@@ -198,3 +213,167 @@ def test_only_a_circular_with_something_to_write_resolves_its_event():
     )
     # a candidate named without a position has no source to take its rows
     assert not pipeline.has_writes(actions(photometry=[Point("AT2026alhu")]))
+
+
+# --- sources SkyPortal already holds ---------------------------------------
+
+ARCSEC = 1 / 3600
+# GRB 261007A's afterglow, and the 20-arcsec EP position near it.
+AFTERGLOW = (11.614167, -17.692222)
+EP_POSITION = (11.6137, -17.6933)
+
+
+def upsert(obj_id, position=AFTERGLOW, error=ARCSEC):
+    return SourceUpsert(
+        obj_id, *position, group_ids=[1988], refined=True, position_error=error, error_stated=True
+    )
+
+
+def point(obj_id):
+    return PhotometryPoint(
+        obj_id=obj_id,
+        mjd=61320.3,
+        filter="sdssr",
+        magsys="ab",
+        instrument_id=4,
+        mag=19.1,
+        magerr=0.1,
+        limiting_mag=None,
+    )
+
+
+def circex_actions(**fields):
+    """Circex's own SkyPortalActions, which routing rebuilds with `replace`."""
+    base = {
+        "source": None,
+        "photometry": [],
+        "redshift": None,
+        "comments": [],
+        "skipped_rows": 0,
+        "extractions": (Extraction(),),
+    }
+    return SkyPortalActions(**{**base, **fields})
+
+
+def held(position=EP_POSITION, error=20 * ARCSEC):
+    return {"ra": position[0], "dec": position[1], "ra_err": error, "dec_err": error}
+
+
+async def test_an_event_held_under_another_name_is_written_there(cfg, stored):
+    """GCN 45837 names GRB 261007A / EP261007a. With EP261007a on SkyPortal,
+    writing under the canonical GRB name would split the event in two."""
+    stored["EP261007a"] = held()
+    built = circex_actions(
+        source=upsert("GRB261007A"),
+        photometry=[point("GRB261007A")],
+        redshift=(2.101, None),
+        source_aliases=("GRB261007A", "EP261007a", "sb26100701"),
+    )
+    _, plan = await run(cfg, built)
+
+    assert [s["id"] for s in ops(plan, "source")] == ["EP261007a"]
+    assert [p["obj_id"] for p in ops(plan, "photometry")] == ["EP261007a"]
+    assert [r["obj_id"] for r in ops(plan, "redshift")] == ["EP261007a"]
+    assert [o["source_id"] for o in ops(plan, "gcn_event_obj")] == ["EP261007a"]
+
+
+async def test_a_follow_up_redshift_reaches_the_source_an_earlier_circular_created(cfg, stored):
+    """GCN 46419 gives GRB 261205A's redshift with only a 0.26-degree LAT box,
+    so it creates no source; an earlier circular placed GRB261205A."""
+    built = circex_actions(redshift=(4.322, None), source_aliases=("GRB261205A",))
+    assert not pipeline.has_writes(pipeline.route_to_stored(built, {}, 46419))
+
+    stored["GRB261205A"] = held()
+    result, plan = await run(cfg, built)
+
+    assert (result.status, result.obj_id) == ("posted", "GRB261205A")
+    assert ops(plan, "redshift") == [
+        {"obj_id": "GRB261205A", "redshift": 4.322, "redshift_error": None}
+    ]
+    assert not ops(plan, "source")
+
+
+@pytest.mark.parametrize(
+    ("stored_error", "moves"),
+    [
+        (20 * ARCSEC, True),  # the afterglow refines the EP position
+        (ARCSEC, False),  # no better than the one in place
+        (None, False),  # nothing says how good the stored one is
+    ],
+)
+async def test_a_held_source_moves_only_onto_a_strictly_better_position(
+    cfg, stored, stored_error, moves
+):
+    """A held source is posted without ra/dec: post_source_async would keep its
+    position but re-index its healpix to the one posted."""
+    stored["GRB261007A"] = held(error=stored_error)
+    built = circex_actions(source=upsert("GRB261007A"), source_aliases=("GRB261007A",))
+    _, plan = await run(cfg, built)
+
+    assert ops(plan, "source") == [{"id": "GRB261007A", "group_ids": [1988]}]
+    expected = {"id": "GRB261007A", "ra": AFTERGLOW[0], "dec": AFTERGLOW[1]}
+    expected.update(ra_err=ARCSEC, dec_err=ARCSEC)
+    assert ops(plan, "move_source") == ([expected] if moves else [])
+    comment = ops(plan, "comment")[0]["text"]
+    if moves:
+        assert f"Source `GRB261007A` moved to RA={AFTERGLOW[0]}" in comment
+    else:
+        assert "Source `GRB261007A`, already on SkyPortal, kept in place" in comment
+
+
+def test_a_retraction_lets_the_counterpart_found_instead_move_the_source(stored):
+    """GCN 41696 withdraws one 0.5-arcsec candidate and reports another to the
+    same accuracy: the source may sit on the withdrawn one."""
+    stored["GRB250101A"] = held(position=(10.0, 20.0), error=0.5 * ARCSEC)
+    built = circex_actions(
+        source=upsert("GRB250101A", position=(10.0, 20.01), error=0.5 * ARCSEC),
+        source_aliases=("GRB250101A",),
+        retracted_ids=("GRB250101A",),
+        extractions=(Extraction(circular_id=41696, retraction=True),),
+    )
+
+    assert pipeline.route_to_stored(built, stored, 41696).source.refined
+    # only the retracting circular itself: another one is held to the stored error
+    assert not pipeline.route_to_stored(built, stored, 41697).source.refined
+
+
+@pytest.mark.parametrize(("held_ids", "resolves"), [({"GRB261205A"}, True), (set(), False)])
+async def test_handle_record_resolves_a_follow_up_to_a_held_source(
+    cfg, stored, monkeypatch, held_ids, resolves
+):
+    """The gate before the write transaction routes too: a follow-up whose only
+    write is a held source's redshift is resolved and re-timed outside it."""
+    stored.update({i: held() for i in held_ids})
+    built = circex_actions(redshift=(4.322, None), source_aliases=("GRB261205A",))
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    models = types.ModuleType("baselayer.app.models")
+    models.async_plain_session_factory = Session
+    app = types.ModuleType("baselayer.app")
+    app.models = models
+    monkeypatch.setitem(sys.modules, "baselayer", types.ModuleType("baselayer"))
+    monkeypatch.setitem(sys.modules, "baselayer.app", app)
+    monkeypatch.setitem(sys.modules, "baselayer.app.models", models)
+    monkeypatch.setattr(pipeline, "prepare_circular", lambda *a, **k: (RECORDS, built))
+
+    async def resolve(session, **kwargs):
+        return gcn_event.EventMatch(dateobs=pipeline._trigger_time(RECORDS))
+
+    handed = {}
+
+    async def process(record, **kwargs):
+        handed.update(kwargs)
+        return pipeline.ProcessResult(circular_id=1)
+
+    monkeypatch.setattr(pipeline, "resolve_circular", resolve)
+    monkeypatch.setattr(pipeline, "process_circular", process)
+    ctx = {"extractor": None, "fetch": None, "cfg": cfg, "writer": SkyPortalWriter(live=False)}
+    await main.handle_record(RECORDS[0], ctx)
+
+    assert (handed["match"] is not None) is resolves
