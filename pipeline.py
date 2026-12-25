@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
+from collections.abc import Collection
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -118,6 +119,127 @@ def detection_window(points: list[Any], pad_days: float = 1.0) -> tuple[str, str
     return mjd_to_iso(min(mjds) - pad_days), mjd_to_iso(max(mjds) + pad_days)
 
 
+def retracted_ids(actions: Any) -> list[str]:
+    """Ids whose earlier Circex photometry a retraction in the gather withdraws.
+
+    A circex without `retracted_ids` withdraws the whole event on a retraction,
+    so the event's own id stands in: its source, or with none (a retraction now
+    creates none) the canonical id that source was posted under.
+    """
+    named = getattr(actions, "retracted_ids", None)
+    if named is not None:
+        return list(named)
+    if not any(getattr(e, "retraction", False) for e in actions.extractions):
+        return []
+    if actions.source is not None:
+        return [actions.source.id]
+    return list(getattr(actions, "source_aliases", ())[:1])
+
+
+@dataclass
+class Writable:
+    """What the actions can write, and what has no source to take it."""
+
+    sources: list[Any] = field(default_factory=list)
+    photometry: list[Any] = field(default_factory=list)
+    redshifts: list[tuple[str, float, float | None]] = field(default_factory=list)
+    orphaned_photometry: list[Any] = field(default_factory=list)
+    orphaned_redshifts: list[tuple[str, float, float | None]] = field(default_factory=list)
+
+
+def writable(actions: Any) -> Writable:
+    """Points and redshifts only for a source written here or one circex marked existing.
+
+    Photometry for an object that does not exist fails `add_external_photometry`
+    and with it the whole circular; this is the rule circex's own poster applies.
+    """
+    sources: dict[str, Any] = {}
+    for upsert in (actions.source, *getattr(actions, "candidate_sources", ())):
+        if upsert is not None:
+            sources.setdefault(upsert.id, upsert)
+    out = Writable(sources=list(sources.values()))
+    targets = set(sources) | set(getattr(actions, "existing_targets", ()))
+    for point in actions.photometry:
+        (out.photometry if point.obj_id in targets else out.orphaned_photometry).append(point)
+
+    aliases = getattr(actions, "source_aliases", ())
+    event_id = actions.source.id if actions.source is not None else next(iter(aliases), None)
+    redshifts = list(getattr(actions, "candidate_redshifts", ()))
+    if actions.redshift is not None and event_id is not None:
+        redshifts.insert(0, (event_id, *actions.redshift))
+    for entry in redshifts:
+        (out.redshifts if entry[0] in targets else out.orphaned_redshifts).append(entry)
+    return out
+
+
+def has_writes(actions: Any) -> bool:
+    """Whether there is anything to resolve the event for.
+
+    Candidates are sources in their own right and a retraction flags rows
+    posted earlier, so neither needs the event to have a source.
+    """
+    return bool(
+        writable(actions).sources
+        or getattr(actions, "existing_targets", ())
+        or retracted_ids(actions)
+    )
+
+
+def _lookup_ids(actions: Any) -> set[str]:
+    """Every id circex may ask about while routing the actions to stored sources,
+    or while aggregating them again with what SkyPortal holds."""
+    try:
+        from circex.consume.routing import lookup_ids
+    except ImportError:  # a circex without it routes nothing (see route_to_stored)
+        return set()
+    return lookup_ids(actions)
+
+
+async def stored_sources(session: Any, actions: Any) -> dict[str, dict[str, Any]]:
+    """SkyPortal's position record of each source the actions could write to, by id.
+
+    Circex asks whether an id exists synchronously, so everything it may ask
+    about is read up front in one query.
+    """
+    ids = _lookup_ids(actions)
+    if not ids:
+        return {}
+    import sqlalchemy as sa
+    from skyportal.models import Obj
+
+    rows = await session.execute(
+        sa.select(Obj.id, Obj.ra, Obj.dec, Obj.ra_err, Obj.dec_err).where(Obj.id.in_(ids))
+    )
+    return {row.id: dict(row._mapping) for row in rows}
+
+
+def route_to_stored(actions: Any, stored: dict[str, dict[str, Any]], circular_id: int) -> Any:
+    """The actions bound to the sources SkyPortal holds, as circex's consumer binds them.
+
+    The event and each candidate go under whichever of their ids exists, rows
+    and redshifts reach a source an earlier circular created or the one
+    candidate a circular names, and an upsert of a held source is marked
+    `exists` and `refined` only onto a strictly better position. Runs with
+    nothing held too: a candidate created here can take the event's rows.
+    """
+    try:
+        from circex.consume.routing import route_actions
+    except ImportError:  # a circex without it writes as before
+        return actions
+    return route_actions(actions, circular_id, stored=stored.get)
+
+
+def _held(stored: dict[str, dict[str, Any]] | None) -> dict[str, Any]:
+    """aggregate_event's `held` argument for what SkyPortal holds, if circex takes one."""
+    if stored is None:
+        return {}
+    try:
+        from circex.consume.routing import held_lookup
+    except ImportError:
+        return {}
+    return {"held": held_lookup(stored=stored.get)}
+
+
 # Identifies this event's Circex comment so later circulars update it in place.
 COMMENT_MARKER = "Extracted by Circex"
 
@@ -128,12 +250,13 @@ GCN_CIRCULAR_URL = "https://gcn.nasa.gov/circulars/{circular_id}"
 _MAX_REPORTED_LINES = 12
 
 
-def build_comment(actions: Any, records: list[dict[str, Any]]) -> str:
+def build_comment(actions: Any, records: list[dict[str, Any]], moved: Collection[str] = ()) -> str:
     """The event-level comment: what the circular reported, and what was written.
 
     Both halves matter to a reader — the measurements restate the circular, and
     the written/not-written sections say what actually reached the database, so a
-    thin light curve is distinguishable from data that was dropped.
+    thin light curve is distinguishable from data that was dropped. `moved` names
+    the held sources whose position this circular moved.
     """
     lines: list[str] = []
     for record in records:
@@ -152,17 +275,21 @@ def build_comment(actions: Any, records: list[dict[str, Any]]) -> str:
         lines.append("**Reported**")
         lines.extend(reported)
 
-    written = _written_lines(actions)
+    planned = writable(actions)
+    written = _written_lines(actions, planned, moved)
     lines.append("")
     lines.append("**Written to SkyPortal**")
     lines.extend(written or ["- nothing postable from this circular"])
 
-    if actions.skipped_reasons:
-        counts = Counter(actions.skipped_reasons)
+    counts = Counter(actions.skipped_reasons)
+    counts.update(f"no source for {p.obj_id}" for p in planned.orphaned_photometry)
+    if counts or planned.orphaned_redshifts:
         lines.append("")
         lines.append("**Not written**")
         for reason, n in sorted(counts.items()):
             lines.append(f"- {n} photometry row(s): {reason}")
+        for obj_id, z, _ in planned.orphaned_redshifts:
+            lines.append(f"- redshift z = {z}: no source for {obj_id}")
 
     notes = list(dict.fromkeys(n for e in actions.extractions for n in e.extraction_meta.notes))
     if notes:
@@ -218,18 +345,29 @@ def _epoch(row: Any) -> str:
     return (row.obs_time or "").replace("T", " ").replace("Z", " UT").strip()
 
 
-def _written_lines(actions: Any) -> list[str]:
+def _written_lines(actions: Any, planned: Writable, moved: Collection[str] = ()) -> list[str]:
     lines: list[str] = []
-    if actions.source is not None:
+    for upsert in planned.sources:
+        kind = "Source" if upsert is actions.source else "Candidate source"
+        if not getattr(upsert, "exists", False):
+            lines.append(f"- {kind} `{upsert.id}` at RA={upsert.ra}, Dec={upsert.dec}")
+        elif upsert.id in moved:
+            lines.append(f"- {kind} `{upsert.id}` moved to RA={upsert.ra}, Dec={upsert.dec}")
+        else:
+            # Posting a held source changes nothing about where it sits.
+            lines.append(f"- {kind} `{upsert.id}`, already on SkyPortal, kept in place")
+    bands: dict[str, list[str]] = {}
+    for point in planned.photometry:
+        bands.setdefault(point.obj_id, []).append(point.filter)
+    for obj_id, filters in bands.items():
         lines.append(
-            f"- Source `{actions.source.id}` at RA={actions.source.ra}, Dec={actions.source.dec}"
+            f"- {len(filters)} photometry point(s) on `{obj_id}`: {', '.join(sorted(set(filters)))}"
         )
-    if actions.photometry:
-        bands = sorted({p.filter for p in actions.photometry})
-        lines.append(f"- {len(actions.photometry)} photometry point(s): {', '.join(bands)}")
-    if actions.redshift is not None:
-        z, z_err = actions.redshift
-        lines.append(f"- Redshift z = {z}" + (f" +/- {z_err}" if z_err is not None else ""))
+    for obj_id, z, z_err in planned.redshifts:
+        error = f" +/- {z_err}" if z_err is not None else ""
+        lines.append(f"- Redshift z = {z}{error} on `{obj_id}`")
+    for obj_id in retracted_ids(actions):
+        lines.append(f"- Earlier Circex photometry on `{obj_id}` marked unreliable (retracted)")
     for label in _classifications(actions):
         lines.append(f"- Classification: {label}")
     return lines
@@ -265,12 +403,14 @@ def prepare_circular(
     fetch: Any,
     cfg: dict[str, Any],
     trigger_time: Any = None,
+    stored: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], Any]:
     """Fetch the cross-referenced circulars and extract them.
 
     Kept out of `process_circular` because both steps are slow — the extraction
     can take minutes against a language model — and a database session held open
-    across them is closed under `idle_in_transaction_session_timeout`.
+    across them is closed under `idle_in_transaction_session_timeout`. `stored`
+    is what SkyPortal holds of the ids a first pass found (see stored_sources).
     """
     from circex.bot.aggregate import aggregate_event, gather_by_xref
 
@@ -289,6 +429,10 @@ def prepare_circular(
         bandpass_instrument_map=spcfg.get("bandpass_instrument_map") or {},
         default_instrument_id=spcfg.get("default_instrument_id"),
         group_ids=spcfg.get("group_ids") or [],
+        # A candidate on the source the event already has is the event, even
+        # when no gathered circular places the event; routing cannot fold it in
+        # afterwards.
+        **_held(stored),
     )
     if filters := spcfg.get("instrument_filters"):
         actions = drop_undeclared(actions, filters)
@@ -320,6 +464,17 @@ def renamed(actions: Any, obj_id: str) -> Any:
     )
 
 
+def regated(actions: Any, stored: dict[str, dict[str, Any]]) -> Any:
+    """The actions' sources marked held, and moved only as circex's gate allows,
+    by what SkyPortal holds under their ids now."""
+    try:
+        from circex.bot.aggregate import gate_position_moves, locate_sources
+    except ImportError:  # a circex without the gate writes as before
+        return actions
+    sitting, absent = locate_sources(actions, stored=stored.get)
+    return gate_position_moves(actions, sitting, absent)
+
+
 async def resolve_circular(
     session: Any, *, records: list[dict[str, Any]], actions: Any, cfg: dict[str, Any]
 ) -> Any:
@@ -343,16 +498,23 @@ def needs_reaggregation(records: list[dict[str, Any]], match: Any) -> bool:
 
 
 def reaggregated(
-    record: dict[str, Any], match: Any, *, extractor: Any, fetch: Any, cfg: dict[str, Any]
+    record: dict[str, Any],
+    match: Any,
+    *,
+    extractor: Any,
+    fetch: Any,
+    cfg: dict[str, Any],
+    stored: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], Any]:
-    """Redo the aggregation against the event's dateobs.
+    """Redo the aggregation against the event's dateobs and what SkyPortal holds.
 
     The first pass timed relative epochs against the earliest circular, which
-    trails the burst. Runs outside the transaction: it fetches and extracts, and
-    a transaction left idle that long is closed by the database.
+    trails the burst, and knew nothing of the sources already there. Runs
+    outside the transaction: it fetches and extracts, and a transaction left
+    idle that long is closed by the database.
     """
     return prepare_circular(
-        record, extractor=extractor, fetch=fetch, cfg=cfg, trigger_time=match.dateobs
+        record, extractor=extractor, fetch=fetch, cfg=cfg, trigger_time=match.dateobs, stored=stored
     )
 
 
@@ -385,16 +547,21 @@ async def process_circular(
         else prepare_circular(record, extractor=extractor, fetch=fetch, cfg=cfg)
     )
     result = ProcessResult(circular_id=circular_id)
-    # A circular that tabulates candidates has no event-level source of its own:
-    # the objects it announces are the sources, so it must not stop here.
-    if actions.source is None and not actions.candidate_sources:
+    stored = await stored_sources(session, actions)
+    actions = route_to_stored(actions, stored, circular_id)
+    if not has_writes(actions):
         return result
-    result.obj_id = (
-        actions.source.id if actions.source is not None else actions.candidate_sources[0].id
-    )
+    ids = [
+        *(s.id for s in writable(actions).sources),
+        *getattr(actions, "existing_targets", ()),
+        *retracted_ids(actions),
+    ]
+    result.obj_id = ids[0] if ids else None
 
     names = event_names(actions)
     result.names = names
+    # A caller passing both has redone the aggregation outside the transaction.
+    reaggregate = prepared is None or match is None
     if match is None:
         match = await resolve_circular(session, records=records, actions=actions, cfg=cfg)
     if match is None:
@@ -404,36 +571,47 @@ async def process_circular(
         return result
     result.dateobs, result.matched_by = str(match.dateobs), match.matched_by
 
-    if needs_reaggregation(records, match):
-        records, actions = reaggregated(record, match, extractor=extractor, fetch=fetch, cfg=cfg)
+    if reaggregate and (needs_reaggregation(records, match) or stored):
+        records, actions = reaggregated(
+            record, match, extractor=extractor, fetch=fetch, cfg=cfg, stored=stored
+        )
+        actions = route_to_stored(actions, await stored_sources(session, actions), circular_id)
 
     if actions.source is not None:
         result.obj_id = await gcn_event.counterpart_id(session, match, names, actions.source.id)
         if result.obj_id != actions.source.id:
             actions = renamed(actions, result.obj_id)
+            # Routing placed the source under its old id; under the one the
+            # event already has, it is upserted without a position and moved
+            # only onto a strictly better one.
+            actions = regated(actions, await stored_sources(session, actions))
 
     # A retraction cannot un-post what an earlier circular already wrote, so the
     # rows are marked unreliable instead — the reader sees the measurement and
     # the reason it is no longer trusted.
     withdrawn = [e.circular_id for e in actions.extractions if e.retraction]
-    if withdrawn and actions.source is not None:
-        result.rejected = await writer.reject_photometry(
+    for obj_id in retracted_ids(actions):
+        result.rejected += await writer.reject_photometry(
             session,
-            actions.source.id,
+            obj_id,
             "Counterpart retracted by " + ", ".join(f"GCN {c}" for c in withdrawn) + ".",
         )
 
+    planned = writable(actions)
+    moved: list[str] = []
     if writes.get("source", True):
-        # A circular tabulating counterpart candidates names each one, so each is
-        # written as its own source before the photometry that keys to it.
-        for candidate in actions.candidate_sources:
-            await writer.write_source(session, candidate, group_ids)
-        if actions.source is not None:
-            await writer.write_source(session, actions.source, group_ids)
-        result.photometry = await writer.write_photometry(session, actions.photometry, group_ids)
-        if actions.redshift is not None and actions.source is not None:
-            z, z_err = actions.redshift
-            await writer.set_redshift(session, actions.source.id, z, z_err)
+        # Each source goes in before the photometry that keys to it.
+        for upsert in planned.sources:
+            await writer.write_source(session, upsert, group_ids)
+        # An upsert never moves a held source; circex marks the strictly
+        # better position of one `refined`.
+        for upsert in planned.sources:
+            held = getattr(upsert, "exists", False)
+            if held and upsert.refined and await writer.move_source(session, upsert):
+                moved.append(upsert.id)
+        result.photometry = await writer.write_photometry(session, planned.photometry, group_ids)
+        for obj_id, z, z_err in planned.redshifts:
+            await writer.set_redshift(session, obj_id, z, z_err)
 
     if writes.get("extraction", False):
         # Needs skyportal with the gcneventextractions table; a deployment
@@ -463,8 +641,9 @@ async def process_circular(
         writer,
         match,
         names=names,
-        obj_id=actions.source.id,
-        comment=build_comment(actions, records),
+        obj_id=actions.source.id if actions.source is not None else None,
+        candidate_ids=[s.id for s in planned.sources if s is not actions.source],
+        comment=build_comment(actions, records, moved),
         detection_window=detection_window(actions.photometry),
         position=_position(actions),
         localization_cumprob=float(rcfg.get("localization_cumprob") or 0.95),
