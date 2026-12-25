@@ -309,6 +309,17 @@ def drop_undeclared(actions: Any, filters: dict[int, list[str]]) -> Any:
     )
 
 
+def renamed(actions: Any, obj_id: str) -> Any:
+    old = actions.source.id
+    return replace(
+        actions,
+        source=replace(actions.source, id=obj_id),
+        photometry=[
+            replace(p, obj_id=obj_id) if p.obj_id == old else p for p in actions.photometry
+        ],
+    )
+
+
 async def resolve_circular(
     session: Any, *, records: list[dict[str, Any]], actions: Any, cfg: dict[str, Any]
 ) -> Any:
@@ -395,6 +406,11 @@ async def process_circular(
 
     if needs_reaggregation(records, match):
         records, actions = reaggregated(record, match, extractor=extractor, fetch=fetch, cfg=cfg)
+
+    if actions.source is not None:
+        result.obj_id = await gcn_event.counterpart_id(session, match, names, actions.source.id)
+        if result.obj_id != actions.source.id:
+            actions = renamed(actions, result.obj_id)
 
     # A retraction cannot un-post what an earlier circular already wrote, so the
     # rows are marked unreliable instead — the reader sees the measurement and
