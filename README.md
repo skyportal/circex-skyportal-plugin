@@ -42,6 +42,10 @@ own but re-index its healpix to the one posted. It is moved, the way
 `PATCH /sources` moves one, only onto a strictly better position Circex judges
 to be the same object, and never when it has candidates.
 
+What was read also goes into a second aggregation of the circular, so a
+candidate sitting on the source its event already has is written as the event,
+not as a second object at the same place.
+
 Photometry is not deduplicated by this service. SkyPortal has a unique index
 over `(obj_id, instrument_id, origin, mjd, fluxerr, flux)` and
 `add_external_photometry` resolves collisions against it, so re-seeing an event

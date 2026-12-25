@@ -82,7 +82,8 @@ async def handle_record(record: dict[str, Any], ctx: dict[str, Any]) -> pipeline
     # follows fetches and extracts again, which is far longer than the database
     # leaves a transaction idle. Which sources exist already decides whether
     # there is anything to write: a follow-up's rows and redshift can go to one
-    # an earlier circular created.
+    # an earlier circular created. It also decides the aggregation, so it is
+    # redone with them: a candidate on the event's stored source is the event.
     records, actions = prepared
     match = None
     async with models.async_plain_session_factory() as session:
@@ -92,13 +93,14 @@ async def handle_record(record: dict[str, Any], ctx: dict[str, Any]) -> pipeline
             match = await pipeline.resolve_circular(
                 session, records=records, actions=actions, cfg=ctx["cfg"]
             )
-    if match is not None and pipeline.needs_reaggregation(records, match):
+    if match is not None and (pipeline.needs_reaggregation(records, match) or stored):
         prepared = pipeline.reaggregated(
             record,
             match,
             extractor=ctx["extractor"],
             fetch=ctx["fetch"],
             cfg=ctx["cfg"],
+            stored=stored,
         )
 
     async with models.async_plain_session_factory() as session:

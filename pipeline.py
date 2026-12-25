@@ -186,14 +186,13 @@ def has_writes(actions: Any) -> bool:
 
 
 def _lookup_ids(actions: Any) -> set[str]:
-    """Every id circex may ask about while routing the actions to stored sources."""
-    ids = set(getattr(actions, "source_aliases", ()))
-    upserts = (actions.source, *getattr(actions, "candidate_sources", ()))
-    ids.update(u.id for u in upserts if u is not None)
-    ids.update(p.obj_id for p in actions.photometry)
-    ids.update(entry[0] for entry in getattr(actions, "candidate_redshifts", ()))
-    ids.update(getattr(actions, "event_counterparts", ()))
-    return ids
+    """Every id circex may ask about while routing the actions to stored sources,
+    or while aggregating them again with what SkyPortal holds."""
+    try:
+        from circex.consume.routing import lookup_ids
+    except ImportError:  # a circex without it routes nothing (see route_to_stored)
+        return set()
+    return lookup_ids(actions)
 
 
 async def stored_sources(session: Any, actions: Any) -> dict[str, dict[str, Any]]:
@@ -215,38 +214,30 @@ async def stored_sources(session: Any, actions: Any) -> dict[str, dict[str, Any]
 
 
 def route_to_stored(actions: Any, stored: dict[str, dict[str, Any]], circular_id: int) -> Any:
-    """The actions bound to the sources SkyPortal holds, in circex's consumer's order.
+    """The actions bound to the sources SkyPortal holds, as circex's consumer binds them.
 
-    The event goes under whichever of its ids exists, rows and redshifts reach
-    a source an earlier circular created, and an upsert of a held source is
-    marked `exists` and `refined` only onto a strictly better position.
+    The event and each candidate go under whichever of their ids exists, rows
+    and redshifts reach a source an earlier circular created or the one
+    candidate a circular names, and an upsert of a held source is marked
+    `exists` and `refined` only onto a strictly better position. Runs with
+    nothing held too: a candidate created here can take the event's rows.
     """
-    if not stored:
-        # Nothing held: every upsert creates its source where it says.
-        return actions
     try:
-        from circex.bot.aggregate import (
-            gate_position_moves,
-            locate_sources,
-            mark_existing_targets,
-            resolve_aliases,
-        )
-        from circex.bot.skyportal_map import MAX_SOURCE_POSITION_ERROR_DEG
-    except ImportError:  # a circex without them writes as before
+        from circex.consume.routing import route_actions
+    except ImportError:  # a circex without it writes as before
         return actions
+    return route_actions(actions, circular_id, stored=stored.get)
 
-    exists = stored.__contains__
-    actions = resolve_aliases(actions, exists=exists)
-    actions = mark_existing_targets(actions, exists=exists)
-    sitting, absent = locate_sources(actions, stored=stored.get)
-    if any(e.retraction and e.circular_id == circular_id for e in actions.extractions):
-        # A source whose counterpart this circular withdraws may sit on the
-        # withdrawn one, so where it sits bounds nothing.
-        for obj_id in actions.retracted_ids:
-            where = sitting.get(obj_id)
-            if where is not None and where.ra is not None and where.dec is not None:
-                sitting[obj_id] = replace(where, error=MAX_SOURCE_POSITION_ERROR_DEG)
-    return gate_position_moves(actions, sitting, absent)
+
+def _held(stored: dict[str, dict[str, Any]] | None) -> dict[str, Any]:
+    """aggregate_event's `held` argument for what SkyPortal holds, if circex takes one."""
+    if stored is None:
+        return {}
+    try:
+        from circex.consume.routing import held_lookup
+    except ImportError:
+        return {}
+    return {"held": held_lookup(stored=stored.get)}
 
 
 # Identifies this event's Circex comment so later circulars update it in place.
@@ -412,12 +403,14 @@ def prepare_circular(
     fetch: Any,
     cfg: dict[str, Any],
     trigger_time: Any = None,
+    stored: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], Any]:
     """Fetch the cross-referenced circulars and extract them.
 
     Kept out of `process_circular` because both steps are slow — the extraction
     can take minutes against a language model — and a database session held open
-    across them is closed under `idle_in_transaction_session_timeout`.
+    across them is closed under `idle_in_transaction_session_timeout`. `stored`
+    is what SkyPortal holds of the ids a first pass found (see stored_sources).
     """
     from circex.bot.aggregate import aggregate_event, gather_by_xref
 
@@ -436,6 +429,10 @@ def prepare_circular(
         bandpass_instrument_map=spcfg.get("bandpass_instrument_map") or {},
         default_instrument_id=spcfg.get("default_instrument_id"),
         group_ids=spcfg.get("group_ids") or [],
+        # A candidate on the source the event already has is the event, even
+        # when no gathered circular places the event; routing cannot fold it in
+        # afterwards.
+        **_held(stored),
     )
     if filters := spcfg.get("instrument_filters"):
         actions = drop_undeclared(actions, filters)
@@ -490,16 +487,23 @@ def needs_reaggregation(records: list[dict[str, Any]], match: Any) -> bool:
 
 
 def reaggregated(
-    record: dict[str, Any], match: Any, *, extractor: Any, fetch: Any, cfg: dict[str, Any]
+    record: dict[str, Any],
+    match: Any,
+    *,
+    extractor: Any,
+    fetch: Any,
+    cfg: dict[str, Any],
+    stored: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], Any]:
-    """Redo the aggregation against the event's dateobs.
+    """Redo the aggregation against the event's dateobs and what SkyPortal holds.
 
     The first pass timed relative epochs against the earliest circular, which
-    trails the burst. Runs outside the transaction: it fetches and extracts, and
-    a transaction left idle that long is closed by the database.
+    trails the burst, and knew nothing of the sources already there. Runs
+    outside the transaction: it fetches and extracts, and a transaction left
+    idle that long is closed by the database.
     """
     return prepare_circular(
-        record, extractor=extractor, fetch=fetch, cfg=cfg, trigger_time=match.dateobs
+        record, extractor=extractor, fetch=fetch, cfg=cfg, trigger_time=match.dateobs, stored=stored
     )
 
 
@@ -532,7 +536,8 @@ async def process_circular(
         else prepare_circular(record, extractor=extractor, fetch=fetch, cfg=cfg)
     )
     result = ProcessResult(circular_id=circular_id)
-    actions = route_to_stored(actions, await stored_sources(session, actions), circular_id)
+    stored = await stored_sources(session, actions)
+    actions = route_to_stored(actions, stored, circular_id)
     if not has_writes(actions):
         return result
     ids = [
@@ -544,6 +549,8 @@ async def process_circular(
 
     names = event_names(actions)
     result.names = names
+    # A caller passing both has redone the aggregation outside the transaction.
+    reaggregate = prepared is None or match is None
     if match is None:
         match = await resolve_circular(session, records=records, actions=actions, cfg=cfg)
     if match is None:
@@ -553,8 +560,10 @@ async def process_circular(
         return result
     result.dateobs, result.matched_by = str(match.dateobs), match.matched_by
 
-    if needs_reaggregation(records, match):
-        records, actions = reaggregated(record, match, extractor=extractor, fetch=fetch, cfg=cfg)
+    if reaggregate and (needs_reaggregation(records, match) or stored):
+        records, actions = reaggregated(
+            record, match, extractor=extractor, fetch=fetch, cfg=cfg, stored=stored
+        )
         actions = route_to_stored(actions, await stored_sources(session, actions), circular_id)
 
     if actions.source is not None:
