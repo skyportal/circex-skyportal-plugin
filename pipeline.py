@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -290,7 +290,23 @@ def prepare_circular(
         default_instrument_id=spcfg.get("default_instrument_id"),
         group_ids=spcfg.get("group_ids") or [],
     )
+    if filters := spcfg.get("instrument_filters"):
+        actions = drop_undeclared(actions, filters)
     return records, actions
+
+
+def drop_undeclared(actions: Any, filters: dict[int, list[str]]) -> Any:
+    """SkyPortal refuses a whole upload over one filter its instrument does not declare."""
+    kept = [p for p in actions.photometry if p.filter in filters.get(p.instrument_id, (p.filter,))]
+    dropped = len(actions.photometry) - len(kept)
+    if not dropped:
+        return actions
+    return replace(
+        actions,
+        photometry=kept,
+        skipped_rows=actions.skipped_rows + dropped,
+        skipped_reasons=(*actions.skipped_reasons, *["filter not on the instrument"] * dropped),
+    )
 
 
 async def resolve_circular(

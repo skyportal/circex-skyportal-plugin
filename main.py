@@ -363,6 +363,7 @@ async def learn_instruments(cfg: dict[str, Any]) -> None:
             records = [
                 {
                     "id": r.id,
+                    "type": r.type,
                     "filters": list(r.filters or []),
                     "telescope": {
                         "name": getattr(r.telescope, "name", None),
@@ -375,8 +376,12 @@ async def learn_instruments(cfg: dict[str, Any]) -> None:
         log.warning("could not read instruments; routing falls back to the default: %s", exc)
         return
 
+    # The default instrument's filters must not make a band look shared.
+    default = spcfg.get("default_instrument_id")
+    named = [r for r in records if r["id"] != default]
+    spcfg["instrument_filters"] = {r["id"]: r["filters"] for r in records if r["type"] == "imager"}
     for key, derived in (
-        ("bandpass_instrument_map", derive_bandpass_instrument_map(records)),
+        ("bandpass_instrument_map", derive_bandpass_instrument_map(named)),
         ("instrument_map", derive_instrument_map(records)),
     ):
         spcfg[key] = merge_routing(derived, spcfg.get(key))
