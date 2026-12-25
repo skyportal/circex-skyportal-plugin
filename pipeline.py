@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -290,7 +290,34 @@ def prepare_circular(
         default_instrument_id=spcfg.get("default_instrument_id"),
         group_ids=spcfg.get("group_ids") or [],
     )
+    if filters := spcfg.get("instrument_filters"):
+        actions = drop_undeclared(actions, filters)
     return records, actions
+
+
+def drop_undeclared(actions: Any, filters: dict[int, list[str]]) -> Any:
+    """SkyPortal refuses a whole upload over one filter its instrument does not declare."""
+    kept = [p for p in actions.photometry if p.filter in filters.get(p.instrument_id, (p.filter,))]
+    dropped = len(actions.photometry) - len(kept)
+    if not dropped:
+        return actions
+    return replace(
+        actions,
+        photometry=kept,
+        skipped_rows=actions.skipped_rows + dropped,
+        skipped_reasons=(*actions.skipped_reasons, *["filter not on the instrument"] * dropped),
+    )
+
+
+def renamed(actions: Any, obj_id: str) -> Any:
+    old = actions.source.id
+    return replace(
+        actions,
+        source=replace(actions.source, id=obj_id),
+        photometry=[
+            replace(p, obj_id=obj_id) if p.obj_id == old else p for p in actions.photometry
+        ],
+    )
 
 
 async def resolve_circular(
@@ -379,6 +406,11 @@ async def process_circular(
 
     if needs_reaggregation(records, match):
         records, actions = reaggregated(record, match, extractor=extractor, fetch=fetch, cfg=cfg)
+
+    if actions.source is not None:
+        result.obj_id = await gcn_event.counterpart_id(session, match, names, actions.source.id)
+        if result.obj_id != actions.source.id:
+            actions = renamed(actions, result.obj_id)
 
     # A retraction cannot un-post what an earlier circular already wrote, so the
     # rows are marked unreliable instead — the reader sees the measurement and

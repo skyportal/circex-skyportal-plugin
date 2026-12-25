@@ -304,6 +304,39 @@ async def resolve_event(
     return None
 
 
+def _key(name):
+    return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
+def pick_counterpart(linked, names, obj_id):
+    """The source the event already has under another spelling or trigger name, else obj_id."""
+    if obj_id in linked:
+        return obj_id
+    for other in linked:
+        if _key(other) == _key(obj_id):
+            return other
+    if parse_designation(obj_id) is None:
+        return obj_id
+    # Never within one mission: GRB261108C and GRB261108D are two bursts.
+    known = {_key(n) for n in names if _key(n)[:2] != _key(obj_id)[:2]}
+    for other in linked:
+        if _key(other) in known and parse_designation(other) is not None:
+            return other
+    return obj_id
+
+
+async def counterpart_id(session, match, names, obj_id):
+    import sqlalchemy as sa
+    from skyportal.models import GcnEventObj
+
+    linked = await session.scalars(
+        sa.select(GcnEventObj.obj_id)
+        .where(GcnEventObj.dateobs == match.dateobs)
+        .order_by(GcnEventObj.created_at)
+    )
+    return pick_counterpart(linked.all(), [*names, *match.aliases], obj_id)
+
+
 async def write_event_bindings(
     session,
     writer,
