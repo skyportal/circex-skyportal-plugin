@@ -1,5 +1,12 @@
 """The write gate: nothing reaches the database unless `live` is set."""
 
+import sys
+import types
+from dataclasses import replace
+
+import pytest
+from circex.bot.skyportal_map import SourceUpsert
+
 from skyportal_db import SkyPortalWriter, render_plan
 
 
@@ -60,3 +67,124 @@ async def test_photometry_and_extraction_share_one_origin():
     writer = SkyPortalWriter(live=False)
     await writer.write_photometry(None, [_Point()], [])
     assert writer.plan[0]["payload"]["origin"] == [ORIGIN]
+
+
+ARCSEC = 1 / 3600
+UPSERT = SourceUpsert("GRB261007A", 11.614167, -17.692222, position_error=ARCSEC)
+
+
+async def test_a_new_source_keeps_its_error_and_a_held_one_is_sent_no_position():
+    """post_source_async re-indexes a held object's healpix to any ra/dec posted."""
+    writer = SkyPortalWriter(live=False)
+    await writer.write_source(None, UPSERT, [1])
+    await writer.write_source(None, replace(UPSERT, exists=True), [1])
+
+    assert [p["payload"] for p in writer.plan] == [
+        {
+            "id": "GRB261007A",
+            "ra": 11.614167,
+            "dec": -17.692222,
+            "ra_err": ARCSEC,
+            "dec_err": ARCSEC,
+            "group_ids": [1],
+        },
+        {"id": "GRB261007A", "group_ids": [1]},
+    ]
+
+
+class _MoveSession:
+    """Answers the candidate lookup, then the object lookup."""
+
+    def __init__(self, candidate, obj):
+        self.answers = [candidate, obj]
+        self.rolled_back = False
+
+    async def flush(self):
+        pass
+
+    async def scalar(self, _stmt):
+        return self.answers.pop(0)
+
+    def begin_nested(self):
+        session = self
+
+        class Savepoint:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, *rest):
+                session.rolled_back = exc_type is not None
+                return False
+
+        return Savepoint()
+
+
+@pytest.fixture
+def skyportal_stubs(monkeypatch):
+    """The modules a live move imports; healpix fails for a dec of 99."""
+    dropped = []
+
+    class Query:
+        def where(self, *a):
+            return self
+
+        def limit(self, *a):
+            return self
+
+    def lonlat_to_healpix(lon, lat):
+        if lat.value == 99:
+            raise ValueError("bad latitude")
+        return (lon.value, lat.value)
+
+    sa = types.ModuleType("sqlalchemy")
+    sa.select = lambda *a: Query()
+    models = types.ModuleType("skyportal.models")
+    models.Candidate = models.Obj = types.SimpleNamespace(id=None, obj_id=None)
+    source = types.ModuleType("skyportal.handlers.api.source")
+    source.remove_obj_thumbnails = dropped.append
+    ha = types.ModuleType("healpix_alchemy")
+    ha.constants = types.SimpleNamespace(
+        HPX=types.SimpleNamespace(lonlat_to_healpix=lonlat_to_healpix)
+    )
+    for name, module in {
+        "sqlalchemy": sa,
+        "skyportal.models": models,
+        "skyportal.handlers.api.source": source,
+        "healpix_alchemy": ha,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    return dropped
+
+
+def _obj():
+    return types.SimpleNamespace(ra=11.6137, dec=-17.6933, ra_err=None, dec_err=None, healpix=None)
+
+
+async def test_a_live_move_updates_the_object_as_patch_does(skyportal_stubs):
+    obj = _obj()
+    moved = await SkyPortalWriter(live=True).move_source(_MoveSession(None, obj), UPSERT)
+
+    assert moved
+    assert (obj.ra, obj.dec, obj.ra_err, obj.dec_err) == (11.614167, -17.692222, ARCSEC, ARCSEC)
+    assert obj.healpix == (11.614167, -17.692222)
+    assert skyportal_stubs == ["GRB261007A"], "cutouts of the old field are dropped"
+
+
+async def test_an_object_with_candidates_is_not_moved(skyportal_stubs):
+    """SkyPortal refuses to move one; asking would only fail."""
+    obj = _obj()
+    moved = await SkyPortalWriter(live=True).move_source(_MoveSession(7, obj), UPSERT)
+
+    assert not moved
+    assert (obj.ra, obj.dec) == (11.6137, -17.6933)
+    assert not skyportal_stubs
+
+
+async def test_a_failed_move_is_undone_alone_and_does_not_raise(skyportal_stubs):
+    """A refined position is not worth failing the circular over."""
+    session = _MoveSession(None, _obj())
+    moved = await SkyPortalWriter(live=True).move_source(session, replace(UPSERT, dec=99.0))
+
+    assert not moved
+    assert session.rolled_back
+    assert not skyportal_stubs

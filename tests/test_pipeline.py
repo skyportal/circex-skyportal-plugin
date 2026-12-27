@@ -1,5 +1,6 @@
 """Pure helpers. The write path is exercised in fritz's in-container tests."""
 
+import sys
 from datetime import UTC, datetime
 
 import pytest
@@ -207,18 +208,48 @@ def test_reaggregation_runs_without_a_session(monkeypatch):
 
     seen = {}
 
-    def fake_prepare(record, *, extractor, fetch, cfg, trigger_time=None):
-        seen["trigger_time"] = trigger_time
+    def fake_prepare(record, *, extractor, fetch, cfg, trigger_time=None, stored=None):
+        seen.update(trigger_time=trigger_time, stored=stored)
         return ([{"circularId": 1}], "actions")
 
     monkeypatch.setattr(pipeline, "prepare_circular", fake_prepare)
     dateobs = datetime(2026, 9, 3, 12, 36, 47, tzinfo=UTC)
+    held = {"GRB260310A": {"ra": 219.31726, "dec": 71.84176, "ra_err": None, "dec_err": None}}
     records, actions = pipeline.reaggregated(
         {"circularId": 1},
         types.SimpleNamespace(dateobs=dateobs),
         extractor=None,
         fetch=None,
         cfg={},
+        stored=held,
     )
-    assert seen["trigger_time"] == dateobs
+    assert seen == {"trigger_time": dateobs, "stored": held}
     assert actions == "actions"
+
+
+def test_prepare_aggregates_with_what_skyportal_holds(monkeypatch):
+    """GCN 44160 places AT2026fgk on the source GRB260310A has, and nothing in its
+    gather places the burst: only where SkyPortal holds the event folds the
+    candidate in, and routing cannot do that after the aggregation."""
+    import pipeline
+
+    seen = {}
+    monkeypatch.setattr("circex.bot.aggregate.gather_by_xref", lambda *a, **k: [{"circularId": 1}])
+    monkeypatch.setattr(
+        "circex.bot.aggregate.aggregate_event",
+        lambda records, extractor, **kw: seen.update(kw) or "actions",
+    )
+    held = {"GRB260310A": {"ra": 219.31726, "dec": 71.84176, "ra_err": None, "dec_err": None}}
+    pipeline.prepare_circular({"circularId": 1}, extractor=None, fetch=None, cfg={}, stored=held)
+    where = seen["held"]("GRB260310A")
+    assert (where.ra, where.dec) == (219.31726, 71.84176)
+    assert seen["held"]("AT2026fgk") is None
+
+    seen.clear()
+    pipeline.prepare_circular({"circularId": 1}, extractor=None, fetch=None, cfg={})
+    assert "held" not in seen  # the first pass, before anything is read
+
+    # an aggregate_event that predates `held` is not handed one
+    monkeypatch.setitem(sys.modules, "circex.consume.routing", None)
+    pipeline.prepare_circular({"circularId": 1}, extractor=None, fetch=None, cfg={}, stored=held)
+    assert "held" not in seen
