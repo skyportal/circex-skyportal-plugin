@@ -49,7 +49,9 @@ not as a second object at the same place.
 Photometry is not deduplicated by this service. SkyPortal has a unique index
 over `(obj_id, instrument_id, origin, mjd, fluxerr, flux)` and
 `add_external_photometry` resolves collisions against it, so re-seeing an event
-is idempotent and survives restarts.
+is idempotent and survives restarts. When a circular is read differently the
+next time, because GCN corrected it or circex improved, its new points replace
+the earlier ones on that source.
 
 ## Resolving the event
 
