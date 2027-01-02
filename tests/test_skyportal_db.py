@@ -188,3 +188,62 @@ async def test_a_failed_move_is_undone_alone_and_does_not_raise(skyportal_stubs)
     assert not moved
     assert session.rolled_back
     assert not skyportal_stubs
+
+
+def _row(id, circular_id, obj_id="GRB260604C"):
+    return types.SimpleNamespace(id=id, obj_id=obj_id, altdata={"circex_circular_id": circular_id})
+
+
+@pytest.mark.parametrize(("ids", "deleted"), [([11], [1, 2]), (None, [])])
+async def test_a_circular_read_again_replaces_its_earlier_points(monkeypatch, ids, deleted):
+    """A failed upload returns no ids, and must not cost the earlier points."""
+    stored = [_row(1, 44834), _row(2, 44834), _row(3, 44835), _row(11, 44834)]
+    stats, gone = [], []
+
+    class Query:
+        def where(self, *a):
+            return self
+
+    class Column:
+        def in_(self, _values):
+            return True
+
+    class Session:
+        async def scalar(self, _stmt):
+            return None
+
+        async def scalars(self, _stmt):
+            result = types.SimpleNamespace(all=lambda: stored)
+            return types.SimpleNamespace(unique=lambda: result)
+
+        async def delete(self, row):
+            gone.append(row.id)
+
+        async def flush(self):
+            pass
+
+    async def add_external_photometry(*a, **kw):
+        return ids, None
+
+    async def full_update_phot_stats(_session, obj_ids):
+        stats.extend(obj_ids)
+
+    sa = types.ModuleType("sqlalchemy")
+    sa.select = lambda *a: Query()
+    models = types.ModuleType("skyportal.models")
+    models.User = types.SimpleNamespace(id=None)
+    models.Photometry = types.SimpleNamespace(obj_id=Column(), origin=None, owner_id=None)
+    photometry = types.ModuleType("skyportal.handlers.api.photometry")
+    photometry.add_external_photometry = add_external_photometry
+    photometry.full_update_phot_stats = full_update_phot_stats
+    for name, module in {
+        "sqlalchemy": sa,
+        "skyportal.models": models,
+        "skyportal.handlers.api.photometry": photometry,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, module)
+
+    await SkyPortalWriter(live=True).write_photometry(Session(), [_Point()], [1])
+
+    assert gone == deleted
+    assert stats == (["GRB260604C"] if deleted else [])

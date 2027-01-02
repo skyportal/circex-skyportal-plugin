@@ -8,7 +8,8 @@ writes the source and the event-level attachments.
 Photometry is not deduplicated here. SkyPortal has a unique index over
 (obj_id, instrument_id, origin, mjd, fluxerr, flux) and `add_external_photometry`
 resolves collisions against it, so re-seeing an event is idempotent by
-construction and survives restarts.
+construction and survives restarts. A circular read differently the next time
+has its earlier points replaced.
 
 Circex imports are deferred so this module loads without a model server or the
 archive.

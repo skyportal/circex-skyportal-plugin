@@ -106,7 +106,9 @@ class SkyPortalWriter:
 
         The payload is column-oriented (PhotMagFlexible), and duplicates are
         resolved against SkyPortal's unique deduplication index rather than by
-        tracking what this process has already sent.
+        tracking what this process has already sent. A circular read again, after
+        GCN corrected it or circex improved, replaces the points of its earlier
+        reading on the same source.
         """
         # Mag-space and flux-space rows carry different required keys, so they are
         # grouped separately: one payload cannot be validated as both.
@@ -116,6 +118,8 @@ class SkyPortalWriter:
             by_instrument[(point.obj_id, point.instrument_id, flux_space)].append(point)
 
         written = 0
+        posted: set[int] = set()
+        failed = False
         for (obj_id, instrument_id, flux_space), rows in by_instrument.items():
             payload: dict[str, Any] = {
                 "obj_id": obj_id,
@@ -145,9 +149,48 @@ class SkyPortalWriter:
             from skyportal.models import User
 
             user = await session.scalar(sa.select(User).where(User.id == self.user_id))
-            await add_external_photometry(
+            ids, _ = await add_external_photometry(
                 payload, user, session, duplicates="update", refresh=False
             )
+            if ids is None:
+                failed = True
+            else:
+                posted.update(ids)
+
+        if not self.live or not points:
+            return written
+        if failed:
+            log.warning("an upload failed: the points of earlier readings are kept")
+            return written
+
+        import sqlalchemy as sa
+        from skyportal.handlers.api.photometry import full_update_phot_stats
+        from skyportal.models import Photometry
+
+        read = {
+            (p.obj_id, circular_id)
+            for p in points
+            if (circular_id := p.altdata.get("circex_circular_id"))
+        }
+        stored = await session.scalars(
+            sa.select(Photometry).where(
+                Photometry.obj_id.in_({obj_id for obj_id, _ in read}),
+                Photometry.origin == ORIGIN,
+                Photometry.owner_id == self.user_id,
+            )
+        )
+        stale = [
+            row
+            for row in stored.unique().all()
+            if row.id not in posted
+            and (row.obj_id, (row.altdata or {}).get("circex_circular_id")) in read
+        ]
+        for row in stale:
+            await session.delete(row)
+        if stale:
+            await session.flush()
+            await full_update_phot_stats(session, {row.obj_id for row in stale})
+            log.info("replaced %d photometry point(s) of earlier readings", len(stale))
         return written
 
     async def write_extraction(
